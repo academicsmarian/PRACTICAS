@@ -1,7 +1,9 @@
 ---
 title: "MEMORIA PRACTICAS"
 author: "MARIAN MENDOZA"
-format: html
+format:
+  html:
+    embed-resources: true
 editor: visual
 ---
 
@@ -20,16 +22,6 @@ Curar, mediante herramientas bioinformáticas de análisis de expresión, una li
 Recopilar la lista inicial de genes y loci asociados a riesgo de T2D a partir de los catálogos GWAS y de recursos públicos de referencia, y definir los criterios de curación del panel.
 
 Para recopilar el loci y genes de riesgo se iniciará con leer las señales.
-
-1.  Leer señales
-
-2.  Calcular la ventana de ±500 kb
-
-3.  Bajar genes con biomaRt
-
-4.  Cruzar con findOverlaps
-
-5.  Filtrar codificantes y guar
 
 ```{r}
 #| label: instalacion
@@ -88,9 +80,11 @@ nrow(signals)                  # 1.289 señales
 length(unique(signals$locus))  # 611 loci
 ```
 
-Una vez obtenido el data frame limpio, pasamos a calcular la ventana de búsqueda de ±500 kb, así como fue usado en el paper de referencia.
+Tras la limpieza, la tabla muestra que hay 1289 señales independientes asociadas a T2D con significación genomica y agrupadas en 611 loci. Estas cifras coinciden con las publicadas por Suzuki, lo que confirma que la tabla se leyó muy bien.
 
-La mayoría de las variantes asociadas a T2D se encuentran en regiones no codificantes y pueden regular genes situados a cientos de kilobases. Por ello, para cada variante índice se define una ventana de ±500 kb y se consideran candidatos todos los genes que se solapan con ella. Este criterio, habitual en estudios GWAS, prioriza no perder el gen efector, a costa de incluir más candidatos que se filtrarán en pasos posteriores con datos de expresión.
+Con esto, cada señal está representada por una variante índice y cada locus es una región que puede tener una o más señales independientes, si en caso hay más señales indica que algunas regiones albergan varias variantes con efectos independientes sobre el riesgo de tener T2D.
+
+Luego, para cada variante índice se define una ventana de de ±500 kb y se consideran candidatos todos los genes que se solapan con ella, ya que la mayoría de variantes se encuentran en regiones no codificantes y pueden regular genes situados a cientos de kilobases. Se considera ese rango para mantener concordancia con el paper de referencia.
 
 ```{r}
 #| label: ventana
@@ -105,11 +99,9 @@ signals$inicio[signals$inicio < 1] <- 1
 head(signals[, c("rsid", "chr", "pos_b37", "inicio", "fin")])
 ```
 
-Por otro lado, con la tabla de genes extraida de Ensembl con la referencia grch37 (porque es la que usa también el paper de referencia),
+Para saber qué genes caen dentro de cada ventana explorada antes, es necesario tener las coordenadas de todos los genes humanos, para ello he descargado la versión GRCh37 que es la misma que usa Suzuki et al., 2024 para que las posiciones sean comparables. En la tabla se incluye el identificador de Ensembl, nombre del gen, cromosoma, posiciones de inicio y fin y el tipo de gen.
 
-*Para saber qué genes caen dentro de cada ventana, necesito las coordenadas de todos los genes humanos. Las descargué de Ensembl BioMart (versión GRCh37.p13, la misma que usa Suzuki et al., 2024, para que las posiciones sean comparables), con fecha \[pon aquí el día\]. La tabla incluye el identificador de Ensembl, el nombre del gen, el cromosoma, las posiciones de inicio y fin y el tipo de gen.*
-
-*Me quedo solo con los genes codificantes de proteína (`protein_coding`), porque son los más fáciles de interpretar biológicamente y los que mejor se miden en los datos de RNA-seq de los pasos siguientes.*
+En los resultados obtenidos, me enfoco en los genes codificantes de proteína ya que son los más fáciles de interpretar biológicamente y los que mejor se miden en lo que se interpretará posteriormente en scRNA-seq y bulk-RNA-seq.
 
 ```{r}
 #| label: leer-genes
@@ -119,14 +111,67 @@ genes <- read.csv("genes_grch37.csv")
 colnames(genes)
 
 # Ponerles nombres cortos (mismo orden que en BioMart)
-colnames(genes) <- c("gene_id", "gene_name", "chr", "gene_start", "gene_end", "gene_type")
+colnames(genes) <- c("gene_id", "chr", "gene_start", "gene_end", "strand", "gene_name", "gene_type")
 
 # Quedarnos solo con los genes que codifican proteínas
 genes <- genes[genes$gene_type == "protein_coding", ]
 
+# Quedarnos solo con los cromosomas normales (1-22, X, Y)
+genes <- genes[genes$chr %in% c(1:22, "X", "Y"), ]
+
 # Comprobación
 head(genes)
-nrow(genes)   # esperado: unos 20.000
+nrow(genes)   
 ```
 
+Tras el filtro de anotación de Ensembl, quedaron 20 314 genes codificantes de proteínas. Este conjunto de genes servirá para calcular después la priorización de candidatos.
+
+Para asignar genes candidatos a cada señal, se cruzan las ventanas de ±500 kb con las coordenadas de los genes codificantes. Uso el paquete GenomicRanges, que representa cada ventana y cada gen como una región del genoma (cromosoma, inicio y fin), y la función findOverlaps, que identifica qué genes se solapan, aunque sea parcialmente con cada ventana.
+
+El resultado es una tabla con una fila por cada pareja señal-gen. Un mismo gen puede aparecer varias veces si está cerca de más de una señal, y una señal puede tener varios genes candidatos.
+
+Siendo así que esta lista es el punto de partida para priorizar genes con los siguientes datos de expresión que serán el bulk-RNA-seq y scRNA-seq.
+
+```{r}
+#| label: cruce
+# 1. Convertir las ventanas y los genes en regiones genómicas
+ventanas_gr <- GRanges(seqnames = signals$chr,
+                       ranges = IRanges(start = signals$inicio, end = signals$fin))
+
+genes_gr <- GRanges(seqnames = genes$chr,
+                    ranges = IRanges(start = genes$gene_start, end = genes$gene_end))
+
+# 2. Buscar qué genes se solapan con cada ventana
+solapes <- findOverlaps(ventanas_gr, genes_gr)
+
+# 3. Construir la tabla final: una fila por pareja señal-gen
+resultado <- cbind(signals[queryHits(solapes), c("locus", "rsid", "chr", "pos_b37")],
+                   genes[subjectHits(solapes), c("gene_name", "gene_id", "gene_start", "gene_end")])
+
+# Comprobación
+head(resultado)
+nrow(resultado)                       # número de parejas señal-gen
+length(unique(resultado$gene_name))   # número de genes candidatos distintos
+```
+
+El cruce de las 1289 señales con los genes codificantes dio 14 527 parejas, siendo que aproximadamente hay 11 genes candidatos por señal y en total hay 8 067 genes distintos, por lo que el número de genes únicos menor que el de parejas porque las señales cercanas de un mismo locus.
+
+```{r}
+#| label: guardar 
+
+write.csv(resultado, "T2D_senales_genes_candidatos.csv", row.names = FALSE)
+```
+
+En los siguientes objetivos se filtrarán esos candidatos según su expresión en el islote pancrático y célula beta.
+
 ### Objetivo específico 2:
+
+Curar esa lista mediante el uso de herramientas bioinformáticas que evalúen la relevancia potencial de los loci en el páncreas endocrino adulto, utilizando datos de bulk RNA-seq y scRNA-seq de donantes humanos control y con T2D, junto con conjuntos de genes a lo largo de los estadios de diferenciación (ES, endodermo definitivo, tubo intestinal primitivo, foregut posterior, progenitor pancreático, progenitor endocrino y célula β derivada de células madre), para estimar la relevancia de los genes diana durante el desarrollo.
+
+### Objetivo específico 3:
+
+Interrogar el atlas de scRNA-seq integrado para extraer la expresión de los genes contenidos en los loci de riesgo de T2D, caracterizando su especificidad de tipo celular y sus alteraciones en la célula β de donantes con T2D frente a donantes control.
+
+### Objetivo específico 4:
+
+Integrar los criterios anteriores en un panel curado de genes y loci y documentar un flujo de trabajo reproducible (acceso a datos, control de calidad, análisis y priorización) que sirva de entrada directa para el TFM.
