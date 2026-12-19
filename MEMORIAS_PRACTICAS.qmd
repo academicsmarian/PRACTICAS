@@ -1,0 +1,132 @@
+---
+title: "MEMORIA PRACTICAS"
+author: "MARIAN MENDOZA"
+format: html
+editor: visual
+---
+
+## INTRODUCCION
+
+## PROBLEMA
+
+## OBJETIVOS
+
+### Objetivo general:
+
+Curar, mediante herramientas bioinformáticas de análisis de expresión, una lista de genes y loci asociados a riesgo de diabetes tipo 2 (T2D) con relevancia funcional demostrable en el páncreas endocrino adulto y durante la diferenciación endocrina, que constituya el panel de entrada para la priorización de variantes reguladoras del Trabajo Fin de Máster.
+
+### Objetivo específico 1:
+
+Recopilar la lista inicial de genes y loci asociados a riesgo de T2D a partir de los catálogos GWAS y de recursos públicos de referencia, y definir los criterios de curación del panel.
+
+Para recopilar el loci y genes de riesgo se iniciará con leer las señales.
+
+1.  Leer señales
+
+2.  Calcular la ventana de ±500 kb
+
+3.  Bajar genes con biomaRt
+
+4.  Cruzar con findOverlaps
+
+5.  Filtrar codificantes y guar
+
+```{r}
+#| label: instalacion
+#| eval: false
+# Paquetes necesarios. Ejecutar UNA sola vez en la consola antes de renderizar.
+install.packages(c("BiocManager", "dplyr"))
+
+BiocManager::install("GenomicRanges")
+```
+
+```{r}
+#| label: librerias
+#| message: false
+#| warning: false
+library(dplyr)          # manejo de tablas
+library(GenomicRanges)  # cruce de regiones genómicas
+library(tidyr)
+```
+
+Lo primero será leer las señales de GWAS que se tiene en el documento de referencia utilizado que es el de Suzuki et. al (2024).
+
+```{r}
+#| label: leer-signals
+signals <- read.csv("SUZUKI_ST4_SIGNALS.csv",
+                    sep = ";", dec = ",",
+                    skip = 4, header = FALSE)  
+
+colnames(signals) <- c("locus", "chr", "interval", "previously_reported",
+                       "rsid", "pos_b37", "risk", "other", "raf",
+                       "p", "or_ci", "neff")
+
+# quitar filas vacías o notas al pie del final
+signals <- signals[!is.na(signals$pos_b37) & signals$rsid != "", ]
+
+str(signals)
+nrow(signals)                    # esperado: ~1.289
+length(unique(signals$locus))    # esperado: ~611
+```
+
+Luego, es necesario limpiar la tabla para quitar los NA y los separadores que usa Excel para poder interpretarlos de manera idónea.
+
+```{r}
+#| label: limpiar-signals
+# Quitar los puntos de miles de la posición y convertirla en número
+signals$pos_b37 <- as.numeric(gsub(".", "", signals$pos_b37, fixed = TRUE))
+
+# Quitar espacios al final de los nombres de locus
+signals$locus <- trimws(signals$locus)
+
+# Las filas vacías (celdas combinadas en el Excel) toman el valor de la fila de arriba
+signals$locus[signals$locus == ""] <- NA
+signals <- fill(signals, locus, chr)
+
+# Comprobación
+nrow(signals)                  # 1.289 señales
+length(unique(signals$locus))  # 611 loci
+```
+
+Una vez obtenido el data frame limpio, pasamos a calcular la ventana de búsqueda de ±500 kb, así como fue usado en el paper de referencia.
+
+La mayoría de las variantes asociadas a T2D se encuentran en regiones no codificantes y pueden regular genes situados a cientos de kilobases. Por ello, para cada variante índice se define una ventana de ±500 kb y se consideran candidatos todos los genes que se solapan con ella. Este criterio, habitual en estudios GWAS, prioriza no perder el gen efector, a costa de incluir más candidatos que se filtrarán en pasos posteriores con datos de expresión.
+
+```{r}
+#| label: ventana
+# Zona de búsqueda: 500.000 pb antes y después de cada variante
+signals$inicio <- signals$pos_b37 - 500000
+signals$fin    <- signals$pos_b37 + 500000
+
+# Si el inicio sale negativo (variante cerca del principio del cromosoma), lo dejamos en 1
+signals$inicio[signals$inicio < 1] <- 1
+
+# Comprobación: ver las primeras filas
+head(signals[, c("rsid", "chr", "pos_b37", "inicio", "fin")])
+```
+
+Por otro lado, con la tabla de genes extraida de Ensembl con la referencia grch37 (porque es la que usa también el paper de referencia),
+
+*Para saber qué genes caen dentro de cada ventana, necesito las coordenadas de todos los genes humanos. Las descargué de Ensembl BioMart (versión GRCh37.p13, la misma que usa Suzuki et al., 2024, para que las posiciones sean comparables), con fecha \[pon aquí el día\]. La tabla incluye el identificador de Ensembl, el nombre del gen, el cromosoma, las posiciones de inicio y fin y el tipo de gen.*
+
+*Me quedo solo con los genes codificantes de proteína (`protein_coding`), porque son los más fáciles de interpretar biológicamente y los que mejor se miden en los datos de RNA-seq de los pasos siguientes.*
+
+```{r}
+#| label: leer-genes
+genes <- read.csv("genes_grch37.csv")
+
+# Ver los nombres que puso BioMart
+colnames(genes)
+
+# Ponerles nombres cortos (mismo orden que en BioMart)
+colnames(genes) <- c("gene_id", "gene_name", "chr", "gene_start", "gene_end", "gene_type")
+
+# Quedarnos solo con los genes que codifican proteínas
+genes <- genes[genes$gene_type == "protein_coding", ]
+
+# Comprobación
+head(genes)
+nrow(genes)   # esperado: unos 20.000
+```
+
+### Objetivo específico 2:
